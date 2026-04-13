@@ -6,6 +6,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -15,12 +17,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -29,6 +33,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
@@ -38,8 +43,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.google.android.gms.common.GoogleApiAvailability
-import com.google.android.gms.common.api.AvailabilityException
+import com.google.android.gms.wearable.Node
 import com.google.android.gms.wearable.Wearable
 import com.jackinatox.android.composestarter.data.ConfigSender
 import com.jackinatox.android.composestarter.ui.theme.CompanionAppTheme
@@ -51,10 +55,23 @@ import java.util.Locale
 
 private const val TAG = "CompanionApp"
 
+// Heuristic: Wear OS nodes tend to appear in getConnectedNodes().
+// We additionally cross-reference with the capability client to flag likely watches.
+private const val WEAR_CAPABILITY = "wear"
+
+data class WearNode(
+    val node: Node,
+    val likelyWatch: Boolean
+)
+
 class MainViewModel : ViewModel() {
     var url by mutableStateOf("http://")
     var apiKey by mutableStateOf("")
     var isSending by mutableStateOf(false)
+    var isRefreshing by mutableStateOf(false)
+
+    var nodes by mutableStateOf<List<WearNode>>(emptyList())
+    var selectedNodeId by mutableStateOf<String?>(null)
 
     val logs = mutableStateListOf<LogEntry>()
 
@@ -65,90 +82,76 @@ class MainViewModel : ViewModel() {
 
     private fun log(level: LogLevel, message: String) {
         val entry = LogEntry(timeFormat.format(Date()), level, message)
-        logs.add(0, entry) // newest first
-        val logFn = when (level) {
-            LogLevel.ERROR -> { msg: String -> Log.e(TAG, msg) }
-            LogLevel.WARNING -> { msg: String -> Log.w(TAG, msg) }
-            else -> { msg: String -> Log.i(TAG, msg) }
+        logs.add(0, entry)
+        when (level) {
+            LogLevel.ERROR -> Log.e(TAG, message)
+            LogLevel.WARNING -> Log.w(TAG, message)
+            else -> Log.i(TAG, message)
         }
-        logFn("[${level.name}] $message")
     }
 
     fun clearLogs() = logs.clear()
 
-    fun checkWearableStatus(context: android.content.Context) {
+    fun refreshNodes(context: android.content.Context) {
         viewModelScope.launch {
-            log(LogLevel.INFO, "--- Wearable Status Check ---")
+            isRefreshing = true
+            log(LogLevel.INFO, "--- Scanning for nodes ---")
 
-            // 1. Google Play Services availability
-            val dataClient = Wearable.getDataClient(context)
-            val available = try {
-                GoogleApiAvailability.getInstance().checkApiAvailability(dataClient).await()
-                true
-            } catch (e: AvailabilityException) {
-                log(LogLevel.ERROR, "Wearable API NOT available: ${e.message}")
-                false
+            // Collect node IDs that advertise the "wear" capability
+            val wearNodeIds = try {
+                Wearable.getCapabilityClient(context)
+                    .getCapability(WEAR_CAPABILITY, com.google.android.gms.wearable.CapabilityClient.FILTER_REACHABLE)
+                    .await()
+                    .nodes
+                    .map { it.id }
+                    .toSet()
             } catch (e: Exception) {
-                log(
-                    LogLevel.ERROR,
-                    "API availability check threw: ${e::class.simpleName}: ${e.message}"
-                )
-                false
+                log(LogLevel.WARNING, "Capability check failed (will still show all nodes): ${e.message}")
+                emptySet()
             }
 
-            if (available) {
-                log(LogLevel.SUCCESS, "Wearable Data Layer API is available")
-            } else {
-                log(
-                    LogLevel.WARNING,
-                    "Wearable Data Layer API is NOT available — no Wear OS support or Google Play Services missing"
-                )
+            val allNodes = try {
+                Wearable.getNodeClient(context).connectedNodes.await()
+            } catch (e: Exception) {
+                log(LogLevel.ERROR, "Failed to get connected nodes: ${e::class.simpleName}: ${e.message}")
+                isRefreshing = false
                 return@launch
             }
 
-            // 2. Connected nodes
-            try {
-                val nodeClient = Wearable.getNodeClient(context)
-                val nodes = nodeClient.connectedNodes.await()
-                if (nodes.isEmpty()) {
-                    log(
-                        LogLevel.WARNING,
-                        "No connected Wear OS nodes found (watch not paired/nearby?)"
-                    )
-                } else {
-                    log(LogLevel.SUCCESS, "Connected nodes: ${nodes.size}")
-                    nodes.forEach { node ->
-                        log(
-                            LogLevel.INFO,
-                            "  Node: '${node.displayName}' id=${node.id} nearby=${node.isNearby}"
-                        )
-                    }
-                }
-            } catch (e: Exception) {
-                log(LogLevel.ERROR, "Failed to list nodes: ${e::class.simpleName}: ${e.message}")
+            nodes = allNodes.map { node ->
+                WearNode(node = node, likelyWatch = node.id in wearNodeIds || wearNodeIds.isEmpty())
             }
 
-            // 3. Capability check (optional info)
-            try {
-                val capabilityClient = Wearable.getCapabilityClient(context)
-                val caps = capabilityClient.getAllCapabilities(0).await()
-                if (caps.isEmpty()) {
-                    log(LogLevel.INFO, "No capabilities advertised by connected nodes")
-                } else {
-                    log(LogLevel.INFO, "Capabilities found: ${caps.keys.joinToString()}")
+            if (nodes.isEmpty()) {
+                log(LogLevel.WARNING, "No connected nodes found — is the watch paired and nearby?")
+            } else {
+                log(LogLevel.SUCCESS, "Found ${nodes.size} node(s):")
+                nodes.forEach { wn ->
+                    val watchTag = if (wn.likelyWatch) " [watch]" else ""
+                    log(LogLevel.INFO, "  '${wn.node.displayName}'$watchTag  id=${wn.node.id}  nearby=${wn.node.isNearby}")
                 }
-            } catch (e: Exception) {
-                log(
-                    LogLevel.WARNING,
-                    "Capability check failed (non-critical): ${e::class.simpleName}: ${e.message}"
-                )
             }
 
-            log(LogLevel.INFO, "--- Check complete ---")
+            // Auto-select the first likely watch if nothing is selected yet
+            if (selectedNodeId == null) {
+                val auto = nodes.firstOrNull { it.likelyWatch } ?: nodes.firstOrNull()
+                auto?.let {
+                    selectedNodeId = it.node.id
+                    log(LogLevel.INFO, "Auto-selected: '${it.node.displayName}'")
+                }
+            }
+
+            isRefreshing = false
+            log(LogLevel.INFO, "--- Scan complete ---")
         }
     }
 
     fun sendConfig(context: android.content.Context) {
+        val nodeId = selectedNodeId
+        if (nodeId == null) {
+            log(LogLevel.ERROR, "No node selected — scan and select a device first")
+            return
+        }
         if (url.isBlank()) {
             log(LogLevel.ERROR, "URL is empty — aborting")
             return
@@ -160,53 +163,25 @@ class MainViewModel : ViewModel() {
 
         viewModelScope.launch {
             isSending = true
+            val targetName = nodes.find { it.node.id == nodeId }?.node?.displayName ?: nodeId
             log(LogLevel.INFO, "--- Sending config ---")
+            log(LogLevel.INFO, "Target: '$targetName' ($nodeId)")
             log(LogLevel.INFO, "URL: $url")
-            log(
-                LogLevel.INFO,
-                "API key: ${apiKey.take(4)}${"*".repeat((apiKey.length - 4).coerceAtLeast(0))}"
+            log(LogLevel.INFO, "API key: ${apiKey.take(4)}${"*".repeat((apiKey.length - 4).coerceAtLeast(0))}")
+
+            val result = ConfigSender(context).sendConfig(nodeId, url, apiKey)
+
+            result.fold(
+                onSuccess = {
+                    log(LogLevel.SUCCESS, "Message sent to '$targetName' on path /config/initialSetup")
+                    log(LogLevel.INFO, "Watch app must handle this via a WearableListenerService")
+                },
+                onFailure = { e ->
+                    log(LogLevel.ERROR, "sendMessage failed: ${e::class.simpleName}")
+                    log(LogLevel.ERROR, "Message: ${e.message ?: "(null)"}")
+                    e.cause?.let { log(LogLevel.ERROR, "Cause: ${it::class.simpleName}: ${it.message}") }
+                }
             )
-
-            // Pre-flight: log connected nodes
-            try {
-                val nodes = Wearable.getNodeClient(context).connectedNodes.await()
-                if (nodes.isEmpty()) {
-                    log(
-                        LogLevel.WARNING,
-                        "No connected nodes at send time — data may queue until watch connects"
-                    )
-                } else {
-                    nodes.forEach {
-                        log(
-                            LogLevel.INFO, "Target node: '${it.displayName}' (${it.id})"
-                        )
-                    }
-                }
-            } catch (e: Exception) {
-                log(LogLevel.WARNING, "Could not list nodes before send: ${e.message}")
-            }
-
-            val sender = ConfigSender(context)
-            val result = sender.sendConfig(url, apiKey)
-
-            result.fold(onSuccess = {
-                log(
-                    LogLevel.SUCCESS,
-                    "putDataItem succeeded — data sent to /config/initialSetup"
-                )
-                log(
-                    LogLevel.INFO,
-                    "Note: success means the Data Layer accepted the item; delivery to watch depends on connectivity"
-                )
-            }, onFailure = { e ->
-                log(LogLevel.ERROR, "sendConfig failed: ${e::class.simpleName}")
-                log(LogLevel.ERROR, "Message: ${e.message ?: "(null)"}")
-                e.cause?.let {
-                    log(
-                        LogLevel.ERROR, "Cause: ${it::class.simpleName}: ${it.message}"
-                    )
-                }
-            })
 
             isSending = false
             log(LogLevel.INFO, "--- Done ---")
@@ -231,17 +206,61 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun ConfigScreen(modifier: Modifier = Modifier, vm: MainViewModel = viewModel()) {
     val context = androidx.compose.ui.platform.LocalContext.current
-    val scrollState = rememberScrollState()
 
     Column(
         modifier = modifier
             .fillMaxSize()
             .padding(16.dp)
-            .verticalScroll(scrollState),
+            .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Text("Watch Config Sender", style = MaterialTheme.typography.headlineSmall)
 
+        // ── Device picker ────────────────────────────────────────────────
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("Target Device", style = MaterialTheme.typography.labelLarge)
+            TextButton(
+                onClick = { vm.refreshNodes(context) },
+                enabled = !vm.isRefreshing
+            ) {
+                Text(if (vm.isRefreshing) "Scanning..." else "Scan")
+            }
+        }
+
+        if (vm.nodes.isEmpty()) {
+            Text(
+                "No devices found. Press Scan to search for connected Wear OS nodes.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(8.dp))
+                    .padding(12.dp)
+            )
+        } else {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(8.dp)),
+                verticalArrangement = Arrangement.spacedBy(0.dp)
+            ) {
+                vm.nodes.forEach { wn ->
+                    NodeRow(
+                        wearNode = wn,
+                        selected = vm.selectedNodeId == wn.node.id,
+                        onClick = { vm.selectedNodeId = wn.node.id }
+                    )
+                }
+            }
+        }
+
+        HorizontalDivider()
+
+        // ── Config fields ────────────────────────────────────────────────
         OutlinedTextField(
             value = vm.url,
             onValueChange = { vm.url = it },
@@ -261,50 +280,95 @@ fun ConfigScreen(modifier: Modifier = Modifier, vm: MainViewModel = viewModel())
             modifier = Modifier.fillMaxWidth()
         )
 
-        Row(
-            modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)
+        Button(
+            onClick = { vm.sendConfig(context) },
+            enabled = !vm.isSending && vm.selectedNodeId != null,
+            modifier = Modifier.fillMaxWidth()
         ) {
-            Button(
-                onClick = { vm.checkWearableStatus(context) }, modifier = Modifier.weight(1f)
-            ) {
-                Text("Check Status")
-            }
-
-            Button(
-                onClick = { vm.sendConfig(context) },
-                enabled = !vm.isSending,
-                modifier = Modifier.weight(1f)
-            ) {
-                Text(if (vm.isSending) "Sending..." else "Send to Watch")
-            }
+            Text(if (vm.isSending) "Sending..." else "Send to Watch")
         }
 
         HorizontalDivider()
 
+        // ── Debug log ────────────────────────────────────────────────────
         Row(
-            modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
         ) {
             Text("Debug Log", style = MaterialTheme.typography.labelLarge)
-            TextButton(onClick = { vm.clearLogs() }) {
-                Text("Clear")
-            }
+            TextButton(onClick = { vm.clearLogs() }) { Text("Clear") }
         }
 
         if (vm.logs.isEmpty()) {
             Text(
-                "No logs yet. Press 'Check Status' to test Wearable connectivity.",
+                "No logs yet. Press Scan to start.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         } else {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                vm.logs.forEach { entry ->
-                    LogLine(entry)
-                }
+                vm.logs.forEach { entry -> LogLine(entry) }
             }
         }
 
         Spacer(modifier = Modifier.height(32.dp))
+    }
+}
+
+@Composable
+fun NodeRow(wearNode: WearNode, selected: Boolean, onClick: () -> Unit) {
+    val bg = if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(bg)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        RadioButton(selected = selected, onClick = onClick)
+        Column(modifier = Modifier.weight(1f)) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(wearNode.node.displayName, style = MaterialTheme.typography.bodyMedium)
+                if (wearNode.likelyWatch) {
+                    Text(
+                        "watch",
+                        fontSize = 10.sp,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier
+                            .background(
+                                MaterialTheme.colorScheme.primaryContainer,
+                                RoundedCornerShape(4.dp)
+                            )
+                            .padding(horizontal = 4.dp, vertical = 1.dp)
+                    )
+                }
+                if (!wearNode.node.isNearby) {
+                    Text(
+                        "not nearby",
+                        fontSize = 10.sp,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier
+                            .background(
+                                MaterialTheme.colorScheme.errorContainer,
+                                RoundedCornerShape(4.dp)
+                            )
+                            .padding(horizontal = 4.dp, vertical = 1.dp)
+                    )
+                }
+            }
+            Text(
+                wearNode.node.id,
+                style = MaterialTheme.typography.bodySmall,
+                fontFamily = FontFamily.Monospace,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
     }
 }
 
@@ -316,7 +380,6 @@ fun LogLine(entry: MainViewModel.LogEntry) {
         MainViewModel.LogLevel.SUCCESS -> Color(0xFFE8F5E9) to Color(0xFF1B5E20)
         MainViewModel.LogLevel.INFO -> Color.Transparent to Color.Unspecified
     }
-
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -324,20 +387,10 @@ fun LogLine(entry: MainViewModel.LogEntry) {
             .padding(horizontal = 4.dp, vertical = 2.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
+        Text(entry.time, fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text("[${entry.level.name[0]}]", fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = fg)
         Text(
-            text = entry.time,
-            fontSize = 11.sp,
-            fontFamily = FontFamily.Monospace,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        Text(
-            text = "[${entry.level.name[0]}]",
-            fontSize = 11.sp,
-            fontFamily = FontFamily.Monospace,
-            color = fg
-        )
-        Text(
-            text = entry.message,
+            entry.message,
             fontSize = 11.sp,
             fontFamily = FontFamily.Monospace,
             color = if (fg == Color.Unspecified) MaterialTheme.colorScheme.onSurface else fg,
